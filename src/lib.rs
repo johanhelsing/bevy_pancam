@@ -9,7 +9,7 @@ use bevy::{
     input::{gestures::PinchGesture, mouse::MouseWheel},
     math::{Rect, vec2},
     prelude::*,
-    shape::{Aabb2d, BoundingVolume},
+    shape::Aabb2d,
     window::PrimaryWindow,
 };
 use normalized_zoom_inputs::NormalizedZoomInputs;
@@ -239,8 +239,29 @@ fn constrain_proj_scale(
 /// Since bevy doesn't provide a `shrink` method on a `Rect` yet, we have to
 /// operate on `Aabb2d` type.
 fn clamp_to_safe_zone(pos: Vec2, aabb: Aabb2d, bounded_area_size: Vec2) -> Vec2 {
-    let aabb = aabb.shrink(bounded_area_size / 2.);
-    pos.clamp(aabb.min, aabb.max)
+    // Shrink the bounds by half the visible area on each side, without calling
+    // `Aabb2d::shrink`, which asserts when the result would be inverted.
+    let half_area = bounded_area_size / 2.;
+    let shrunk_min = aabb.min + half_area;
+    let shrunk_max = aabb.max - half_area;
+
+    // When the visible area is larger than the bounds on an axis, shrinking
+    // makes min greater than max on that axis, and clamping would panic.
+    // Center the camera on the bounds on that axis instead.
+    // See https://github.com/johanhelsing/bevy_pancam/issues/73.
+    let center = (aabb.min + aabb.max) / 2.;
+    let clamp_axis = |value: f32, min: f32, max: f32, center: f32| {
+        if min > max {
+            center
+        } else {
+            value.clamp(min, max)
+        }
+    };
+
+    vec2(
+        clamp_axis(pos.x, shrunk_min.x, shrunk_max.x, center.x),
+        clamp_axis(pos.y, shrunk_min.y, shrunk_max.y, center.y),
+    )
 }
 
 fn do_camera_movement(
@@ -537,5 +558,43 @@ mod tests {
             max_scale_within_bounds(vec2(INFINITY, 200.), &proj, window_size).y,
             2.
         );
+    }
+}
+
+#[cfg(test)]
+mod clamp_tests {
+    use super::*;
+
+    #[test]
+    fn clamp_centers_camera_when_view_is_larger_than_bounds() {
+        // Regression test for https://github.com/johanhelsing/bevy_pancam/issues/73:
+        // when the visible area grew larger than the clamped bounds (for example after
+        // resizing the window), shrinking the bounds by half the visible size made
+        // min greater than max, and Vec2::clamp panicked.
+
+        let bounds = Aabb2d::new(Vec2::ZERO, vec2(100., 50.));
+
+        let clamped = clamp_to_safe_zone(vec2(10., -5.), bounds, vec2(300., 200.));
+
+        assert_eq!(clamped, Vec2::ZERO);
+    }
+
+    #[test]
+    fn clamp_centers_only_the_axis_where_view_is_larger_than_bounds() {
+        let bounds = Aabb2d::new(Vec2::ZERO, vec2(100., 50.));
+
+        // Wider than the bounds on x, but still inside them on y.
+        let clamped = clamp_to_safe_zone(vec2(10., 40.), bounds, vec2(300., 50.));
+
+        assert_eq!(clamped, vec2(0., 25.));
+    }
+
+    #[test]
+    fn clamp_still_keeps_camera_inside_bounds_when_view_fits() {
+        let bounds = Aabb2d::new(Vec2::ZERO, vec2(100., 50.));
+
+        let clamped = clamp_to_safe_zone(vec2(1000., -1000.), bounds, vec2(100., 50.));
+
+        assert_eq!(clamped, vec2(50., -25.));
     }
 }
